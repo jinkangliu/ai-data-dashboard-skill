@@ -1,0 +1,29 @@
+{
+  "name": "ai-data-dashboard-example",
+  "private": true,
+  "version": "0.0.1",
+  "type": "module",
+  "scripts": {
+    "dev": "concurrently \"vite\" \"nodemon --config nodemon.json\"",
+    "build": "vue-tsc -b && vite build"
+  },
+  "dependencies": {
+    "@ai-sdk/openai": "^3.0.0",
+    "ai": "^6.0.0",
+    "dotenv": "^16.3.1",
+    "express": "^4.18.3",
+    "mysql2": "^3.6.0",
+    "nanoid": "^5.1.7",
+    "vue": "^3.5.0"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.0",
+    "@vitejs/plugin-vue": "^5.0.0",
+    "concurrently": "^9.0.0",
+    "nodemon": "^3.0.0",
+    "tsx": "^4.0.0",
+    "typescript": "^5.8.0",
+    "vite": "^6.0.0",
+    "vue-tsc": "^2.0.0"
+  }
+}
