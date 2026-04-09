@@ -465,3 +465,336 @@ CONV_MAX_TURNS=10
 # Server
 PORT=3001
 ```
+
+---
+
+### Generate: `src/lib/widget-parser.ts`
+
+```typescript
+/**
+ * Parses show-widget fences from streaming SSE text.
+ *
+ * A show-widget fence looks like:
+ *   ```show-widget
+ *   {"title":"chart_id","widget_code":"<html or svg string>"}
+ *   ```
+ *
+ * During streaming the fence may be incomplete. Use extractTruncatedWidget
+ * to detect a fence that has started but not yet closed.
+ */
+
+const FENCE_RE = /```show-widget\n([\s\S]*?)```/g
+
+export interface ParsedWidget {
+  title: string
+  widget_code: string
+}
+
+export interface TextSegment {
+  type: 'text'
+  content: string
+}
+
+export interface WidgetSegment {
+  type: 'widget'
+  data: ParsedWidget
+}
+
+export type Segment = TextSegment | WidgetSegment
+
+/**
+ * Splits fully-closed fences from surrounding text.
+ * Returns an ordered array of text and widget segments.
+ */
+export function parseAllShowWidgets(raw: string): Segment[] {
+  const segments: Segment[] = []
+  let lastIndex = 0
+  let match: RegExpExecArray | null
+
+  FENCE_RE.lastIndex = 0
+  while ((match = FENCE_RE.exec(raw)) !== null) {
+    if (match.index > lastIndex) {
+      segments.push({ type: 'text', content: raw.slice(lastIndex, match.index) })
+    }
+    try {
+      const parsed: ParsedWidget = JSON.parse(match[1].trim())
+      segments.push({ type: 'widget', data: parsed })
+    } catch {
+      // Malformed JSON in fence — treat as text
+      segments.push({ type: 'text', content: match[0] })
+    }
+    lastIndex = match.index + match[0].length
+  }
+
+  if (lastIndex < raw.length) {
+    segments.push({ type: 'text', content: raw.slice(lastIndex) })
+  }
+
+  return segments
+}
+
+/**
+ * Detects an incomplete (still-streaming) show-widget fence.
+ * Returns the partial widget_code string, or null if no open fence.
+ */
+export function extractTruncatedWidget(raw: string): string | null {
+  const openIdx = raw.lastIndexOf('```show-widget')
+  if (openIdx === -1) return null
+  const afterOpen = raw.slice(openIdx + '```show-widget'.length)
+  if (afterOpen.includes('```')) return null // Already closed
+  // Try to extract widget_code from partial JSON
+  const codeMatch = afterOpen.match(/"widget_code"\s*:\s*"([\s\S]*)$/)
+  return codeMatch ? codeMatch[1] : ''
+}
+```
+
+### Generate: `src/composables/useChat.ts`
+
+```typescript
+/**
+ * SSE streaming chat composable.
+ *
+ * Usage:
+ *   const { content, isStreaming, error, send } = useChat()
+ *   await send({ conversationKey: 'user-123', question: 'show me revenue by dept' })
+ */
+
+import { ref } from 'vue'
+
+export function useChat() {
+  const content = ref('')
+  const isStreaming = ref(false)
+  const error = ref<string | null>(null)
+
+  async function send({
+    conversationKey,
+    question,
+  }: {
+    conversationKey: string
+    question: string
+  }) {
+    content.value = ''
+    error.value = null
+    isStreaming.value = true
+
+    try {
+      const res = await fetch('/api/chat-stream', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ conversationKey, question }),
+      })
+
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      if (!res.body) throw new Error('No response body')
+
+      const reader = res.body.getReader()
+      const decoder = new TextDecoder()
+      let buffer = ''
+
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+
+        buffer += decoder.decode(value, { stream: true })
+        const lines = buffer.split('\n')
+        buffer = lines.pop() ?? ''
+
+        for (const line of lines) {
+          if (!line.startsWith('data: ')) continue
+          const payload = line.slice(6)
+          if (payload === '[DONE]') break
+          if (payload.startsWith('[ERROR]')) {
+            error.value = payload.slice(8)
+            break
+          }
+          try {
+            content.value += JSON.parse(payload)
+          } catch {
+            // Ignore malformed frames
+          }
+        }
+      }
+    } catch (err) {
+      error.value = String(err)
+    } finally {
+      isStreaming.value = false
+    }
+  }
+
+  return { content, isStreaming, error, send }
+}
+```
+
+### Generate: `src/components/WidgetRenderer.vue`
+
+```vue
+<!--
+  Renders a show-widget widget_code string inside a sandboxed iframe.
+  Uses srcdoc injection — never innerHTML — to prevent XSS.
+  CDN allowlist: cdn.jsdelivr.net, cdnjs.cloudflare.com, unpkg.com, esm.sh
+-->
+<template>
+  <div style="position: relative; width: 100%;">
+    <iframe
+      ref="iframeEl"
+      sandbox="allow-scripts"
+      :srcdoc="srcdoc"
+      :title="title || 'Widget'"
+      :style="{
+        width: '100%',
+        height: iframeHeight + 'px',
+        border: 'none',
+        display: 'block',
+        transition: 'height 0.2s ease-out',
+      }"
+      @load="onLoad"
+    />
+  </div>
+</template>
+
+<script setup lang="ts">
+import { ref, computed, onMounted, onUnmounted } from 'vue'
+
+const props = defineProps<{
+  widgetCode: string
+  title?: string
+}>()
+
+const iframeEl = ref<HTMLIFrameElement | null>(null)
+const iframeHeight = ref(300)
+
+// Build srcdoc: inject widget_code into a minimal HTML shell
+const srcdoc = computed(() => `<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: transparent; font-family: system-ui, sans-serif; }
+</style>
+</head>
+<body>
+${props.widgetCode}
+</body>
+</html>`)
+
+function onLoad() {
+  // Read content height from iframe document after load
+  try {
+    const doc = iframeEl.value?.contentDocument
+    if (doc) {
+      iframeHeight.value = doc.documentElement.scrollHeight || 300
+    }
+  } catch {
+    // Cross-origin: keep default height
+  }
+}
+
+// Listen for height updates posted by widget scripts
+function onMessage(e: MessageEvent) {
+  if (e.data?.type === 'widget-height' && typeof e.data.height === 'number') {
+    iframeHeight.value = e.data.height
+  }
+}
+
+onMounted(() => window.addEventListener('message', onMessage))
+onUnmounted(() => window.removeEventListener('message', onMessage))
+</script>
+```
+
+### Generate: `src/components/PresetQuestions.vue`
+
+```vue
+<!--
+  Displays a grid of preset question buttons.
+  Emits 'select' with the question string when clicked.
+
+  Usage:
+    <PresetQuestions :questions="['各部门利润？', '本月敞口？']" @select="send" />
+-->
+<template>
+  <div class="preset-questions">
+    <button
+      v-for="q in questions"
+      :key="q"
+      class="preset-btn"
+      @click="emit('select', q)"
+    >
+      {{ q }}
+    </button>
+  </div>
+</template>
+
+<script setup lang="ts">
+defineProps<{ questions: string[] }>()
+const emit = defineEmits<{ select: [question: string] }>()
+</script>
+
+<style scoped>
+.preset-questions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 12px 0;
+}
+.preset-btn {
+  padding: 6px 14px;
+  border: 1px solid #e2e8f0;
+  border-radius: 9999px;
+  background: #f8fafc;
+  font-size: 13px;
+  cursor: pointer;
+  transition: background 0.15s;
+}
+.preset-btn:hover {
+  background: #e2e8f0;
+}
+</style>
+```
+
+### Generate: `src/App.vue` (minimal wiring example)
+
+```vue
+<template>
+  <div style="max-width: 800px; margin: 0 auto; padding: 24px;">
+    <PresetQuestions :questions="presets" @select="askQuestion" />
+
+    <div v-for="(seg, i) in segments" :key="i" style="margin-top: 16px;">
+      <div v-if="seg.type === 'text'" style="white-space: pre-wrap;">{{ seg.content }}</div>
+      <WidgetRenderer v-else :widget-code="seg.data.widget_code" :title="seg.data.title" />
+    </div>
+
+    <div v-if="isStreaming" style="color: #94a3b8; margin-top: 8px;">Thinking…</div>
+    <div v-if="error" style="color: #ef4444; margin-top: 8px;">{{ error }}</div>
+
+    <form @submit.prevent="askQuestion(input)" style="margin-top: 16px; display: flex; gap: 8px;">
+      <input v-model="input" placeholder="Ask a question…" style="flex: 1; padding: 8px; border: 1px solid #e2e8f0; border-radius: 6px;" />
+      <button type="submit" :disabled="isStreaming">Send</button>
+    </form>
+  </div>
+</template>
+
+<script setup lang="ts">
+import { ref, computed } from 'vue'
+import { nanoid } from 'nanoid'
+import { useChat } from './composables/useChat'
+import { parseAllShowWidgets } from './lib/widget-parser'
+import PresetQuestions from './components/PresetQuestions.vue'
+import WidgetRenderer from './components/WidgetRenderer.vue'
+
+const { content, isStreaming, error, send } = useChat()
+const input = ref('')
+const conversationKey = nanoid()
+
+// Replace with your actual preset questions
+const presets = ['各部门本月利润汇总', '当前敞口风险', '最近30天销售趋势']
+
+const segments = computed(() => parseAllShowWidgets(content.value))
+
+async function askQuestion(question: string) {
+  if (!question.trim() || isStreaming.value) return
+  input.value = ''
+  await send({ conversationKey, question })
+}
+</script>
+```
